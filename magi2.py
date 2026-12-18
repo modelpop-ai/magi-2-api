@@ -17,6 +17,27 @@ from typing import Any
 DEFAULT_BASE_URL = "https://modelpop.dev"
 DONE_STATUSES = {"completed", "succeeded", "success", "done"}
 FAIL_STATUSES = {"failed", "fail", "failure", "error", "expired", "cancelled", "canceled"}
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
+def is_trusted_auth_url(target_url: str, base_url: str = DEFAULT_BASE_URL) -> bool:
+    """Return True ONLY when target_url is HTTPS on modelpop.dev (or the configured base_url host)."""
+    parsed = urllib.parse.urlsplit(target_url)
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    base_host = (urllib.parse.urlsplit(base_url).hostname or "").strip().lower().rstrip(".")
+    return host == "modelpop.dev" or host.endswith(".modelpop.dev") or (bool(base_host) and host == base_host)
+
+
+def build_download_headers(download_url: str, api_key: str, base_url: str = DEFAULT_BASE_URL) -> dict[str, str]:
+    """Attach Authorization Bearer ONLY for trusted ModelPop hosts (never leak keys to third-party CDNs/R2)."""
+    headers = {"User-Agent": "magi-2-api-python/1.0.1"}
+    if is_trusted_auth_url(download_url, base_url):
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
 
 
 def validate_magi2_inputs(
@@ -71,6 +92,10 @@ def build_magi2_payload(
     return body
 
 
+class TransientAPIError(RuntimeError):
+    """Raised on retryable HTTP 429/5xx or non-JSON upstream responses during polling."""
+
+
 def _request_json(
     method: str,
     url: str,
@@ -82,7 +107,7 @@ def _request_json(
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Accept": "application/json",
-        "User-Agent": "magi-2-api-python/1.0.0",
+        "User-Agent": "magi-2-api-python/1.0.1",
     }
     data = None
     if payload is not None:
@@ -93,9 +118,18 @@ def _request_json(
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise TransientAPIError(f"Non-JSON response from {url}: {raw[:200]!r}") from exc
+            if not isinstance(parsed, dict):
+                raise TransientAPIError(f"Unexpected JSON payload type from {url}: {type(parsed).__name__}")
+            return parsed
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:500]
+        if exc.code in TRANSIENT_HTTP_CODES:
+            raise TransientAPIError(f"Transient HTTP {exc.code} from {url}: {detail}") from exc
         raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
 
 
@@ -149,21 +183,35 @@ def generate_magi2_video(
 
     deadline = time.time() + timeout_seconds
     status_data: dict[str, Any] = created
-    while time.time() < deadline:
-        status = str(status_data.get("status") or (status_data.get("data") or {}).get("status") or "").lower()
-        if status in DONE_STATUSES:
+    completed = False
+    last_status = str(status_data.get("status") or (status_data.get("data") or {}).get("status") or "submitted").lower()
+
+    while True:
+        last_status = str(status_data.get("status") or (status_data.get("data") or {}).get("status") or last_status).lower()
+        if last_status in DONE_STATUSES:
+            completed = True
             break
-        if status in FAIL_STATUSES:
+        if last_status in FAIL_STATUSES:
             raise RuntimeError(f"Task {task_id} failed (auto $0 refunded): {status_data}")
-        time.sleep(poll_interval)
-        status_data = _request_json("GET", f"{root}/v1/videos/{urllib.parse.quote(task_id, safe='')}", key)
+        if time.time() >= deadline:
+            break
+        time.sleep(min(poll_interval, max(0.0, deadline - time.time())))
+        try:
+            status_data = _request_json("GET", f"{root}/v1/videos/{urllib.parse.quote(task_id, safe='')}", key)
+        except (TransientAPIError, urllib.error.URLError, TimeoutError):
+            if time.time() >= deadline:
+                break
+            continue
+
+    if not completed:
+        raise TimeoutError(
+            f"Task {task_id} timed out after {timeout_seconds}s before completion (last status: {last_status!r}). "
+            f"Poll GET {root}/v1/videos/{task_id} before retrying."
+        )
 
     video_url = extract_video_url(status_data) or f"{root}/v1/videos/{urllib.parse.quote(task_id, safe='')}/content"
     if out_path:
-        req = urllib.request.Request(
-            video_url,
-            headers={"Authorization": f"Bearer {key}", "User-Agent": "magi-2-api-python/1.0.0"},
-        )
+        req = urllib.request.Request(video_url, headers=build_download_headers(video_url, key, root))
         with urllib.request.urlopen(req, timeout=180) as resp, open(out_path, "wb") as fh:
             fh.write(resp.read())
 
